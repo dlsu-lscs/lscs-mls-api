@@ -127,11 +127,12 @@ jobs:
           fi
           echo "Fail-closed startup checks passed."
 
-      - name: Verify migrations, runtime hardening, authz, OAuth CSRF & DB recovery
+      - name: Verify migrations, PG18 persistence, hardening, authz, OAuth CSRF & DB recovery
         run: |
           set -euo pipefail
           NET="mls-api-ci-net"
           PG="mls-api-ci-pg"
+          PG_VOL="mls-api-ci-pgdata"
           API="mls-api-ci-app"
           PG_PASS="ci-ephemeral-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
           JWT_SEC="ci-jwt-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -140,13 +141,16 @@ jobs:
           cleanup() {
             docker rm -f "${API}" "${PG}" >/dev/null 2>&1 || true
             docker network rm "${NET}" >/dev/null 2>&1 || true
+            docker volume rm "${PG_VOL}" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
 
           docker network create "${NET}" >/dev/null
+          docker volume create "${PG_VOL}" >/dev/null
           docker run -d \
             --name "${PG}" \
             --network "${NET}" \
+            -v "${PG_VOL}:/var/lib/postgresql" \
             -e POSTGRES_USER=ci \
             -e POSTGRES_PASSWORD="${PG_PASS}" \
             -e POSTGRES_DB=mls \
@@ -166,6 +170,33 @@ jobs:
             -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs
           docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
             -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs --status
+
+          echo "=== PostgreSQL 18 volume persistence across container recreation ==="
+          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 <<'SQL'
+            INSERT INTO users (email, given_name, family_name, user_id) VALUES
+              ('persist@dlsu.edu.ph', 'Persist', 'Check', 'google-persist-check');
+          SQL
+          docker rm -f "${PG}" >/dev/null
+          docker run -d \
+            --name "${PG}" \
+            --network "${NET}" \
+            -v "${PG_VOL}:/var/lib/postgresql" \
+            -e POSTGRES_USER=ci \
+            -e POSTGRES_PASSWORD="${PG_PASS}" \
+            -e POSTGRES_DB=mls \
+            postgres:18-alpine >/dev/null
+          for i in $(seq 1 30); do
+            if docker exec "${PG}" psql -U ci -d mls -c 'SELECT 1' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          persisted_email="$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT email FROM users WHERE user_id = 'google-persist-check';")"
+          persisted_mig="$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT count(*) FROM schema_migrations WHERE filename = '0000_initial.sql';")"
+          echo "PG18 recreation check: email=${persisted_email} migrations=${persisted_mig}"
+          test "${persisted_email}" = "persist@dlsu.edu.ph"
+          test "${persisted_mig}" = "1"
+          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 -c "TRUNCATE TABLE users RESTART IDENTITY CASCADE;"
 
           docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 <<'SQL'
             INSERT INTO users (email, given_name, family_name, user_id) VALUES

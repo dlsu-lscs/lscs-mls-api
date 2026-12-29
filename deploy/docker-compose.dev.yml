@@ -1,6 +1,12 @@
 # Controlled DEVELOPMENT deployment configuration for lscs-mls-api (api-v2).
+# Aligns with existing Dokploy / Docker Swarm conventions (resource limits under `deploy:`,
+# no duplicate reverse proxy or TLS terminator — Dokploy's Traefik handles ingress).
 # Always pull a pre-built, CI-verified immutable image tag — NEVER build on the VPS.
-# Supply secrets via host environment / secret manager (never commit .env files).
+# Supply secrets via host environment / Dokploy env manager (never commit .env files).
+#
+# Port policy: dev uses loopback 127.0.0.1:${API_BIND_PORT:-3100} (staging uses 3200)
+# to avoid collisions with staging or Next.js (3000/3001). Under Dokploy Traefik ingress,
+# remove `ports:` and attach `api` to the existing external `dokploy-network`.
 
 services:
   postgres:
@@ -11,15 +17,22 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}
       POSTGRES_DB: ${POSTGRES_DB:-mls_dev}
     volumes:
-      - mls_api_dev_pgdata:/var/lib/postgresql/data
+      # PostgreSQL 18+ official image stores versioned PGDATA under /var/lib/postgresql.
+      # Do NOT mount /var/lib/postgresql/data without overriding PGDATA.
+      - mls_api_dev_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\" && psql -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\" -c 'SELECT 1' >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 15s
-    mem_limit: 512m
-    cpus: 0.5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+        reservations:
+          memory: 128M
     security_opt:
       - no-new-privileges:true
     networks:
@@ -41,8 +54,13 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 256m
-    cpus: 0.25
+    deploy:
+      restart_policy:
+        condition: none
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
     networks:
       - mls_dev_internal
 
@@ -60,8 +78,10 @@ services:
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
       ENABLE_COURSE_SCRAPER: "false"
+    expose:
+      - "3000"
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${API_BIND_PORT:-3100}:3000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -80,8 +100,13 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 384m
-    cpus: 0.5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 384M
+        reservations:
+          memory: 96M
     logging:
       driver: json-file
       options:
@@ -95,4 +120,4 @@ volumes:
 
 networks:
   mls_dev_internal:
-    internal: false
+    internal: true
