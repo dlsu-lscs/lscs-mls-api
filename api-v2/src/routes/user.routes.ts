@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import * as UserController from "../controller/user.controller.js";
+import type { UpdateUser } from "../dtos/user.dto.js";
 import { authMiddleware } from "../middlewares/auth.middleware.js";
 import { requireSelf } from "../middlewares/requireSelf.js";
 
@@ -16,9 +17,21 @@ const userRoutes: FastifyPluginAsync = async (app) => {
   });
 
   // Self-only routes for /users/:id
-  app.get("/:id", { preHandler: requireSelf }, UserController.getUserById);
-  app.put("/:id", { preHandler: requireSelf }, UserController.updateUser);
-  app.delete("/:id", { preHandler: requireSelf }, UserController.deleteUser);
+  app.get<{ Params: { id: string } }>(
+    "/:id",
+    { preHandler: requireSelf },
+    UserController.getUserById,
+  );
+  app.put<{ Params: { id: string }; Body: UpdateUser }>(
+    "/:id",
+    { preHandler: requireSelf },
+    UserController.updateUser,
+  );
+  app.delete<{ Params: { id: string } }>(
+    "/:id",
+    { preHandler: requireSelf },
+    UserController.deleteUser,
+  );
 };
 
 export default userRoutes;
