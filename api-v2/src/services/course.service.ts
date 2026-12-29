@@ -158,10 +158,12 @@ export async function fetchCourses(
   term: number = 0,
   course: string = ''
 ): Promise<void> {
-  // @ts-ignore
-  const { isValidSession, login } = await import("../scripts/login.js");
-  // @ts-ignore
-  const { fetch } = await import("../scripts/fetch.js");
+  // Load optional scraper scripts dynamically so tsc does not pull undeclared
+  // scraper dependencies into the API server compilation graph.
+  const loginModule: string = "../scripts/login.js";
+  const fetchModule: string = "../scripts/fetch.js";
+  const { isValidSession, login } = await import(loginModule);
+  const { fetch } = await import(fetchModule);
 
   let loginAttempts = 0;
   while (!await isValidSession()) {

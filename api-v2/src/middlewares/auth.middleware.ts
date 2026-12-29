@@ -1,5 +1,5 @@
 import jwt from 'jsonwebtoken';
-import type { FastifyRequest, FastifyReply } from "fastify";
+import type { FastifyRequest, FastifyReply, RouteGenericInterface } from "fastify";
 
 interface JwtPayload {
   userId: string;
@@ -23,8 +23,10 @@ export function getJwtSecret(): string {
   return secret;
 }
 
-export const authMiddleware = async (
-  req: FastifyRequest,
+export const authMiddleware = async <
+  T extends RouteGenericInterface = RouteGenericInterface,
+>(
+  req: FastifyRequest<T>,
   reply: FastifyReply,
 ) => {
   const authHeader = req.headers.authorization;
