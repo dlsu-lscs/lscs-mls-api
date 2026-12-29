@@ -108,8 +108,9 @@ export async function runAuthServiceTests() {
       }
     }
 
-    // 2. googleAuth2 — existing user (update path)
+    // 2. googleAuth2 — existing user (update path, including >120-char Google picture URL)
     {
+      const longPictureUrl = `https://lh3.googleusercontent.com/a/${"A".repeat(180)}=s96-c`;
       const restore = withMockedFetch({
         tokeninfo: {
           ok: true,
@@ -131,16 +132,16 @@ export async function runAuthServiceTests() {
             given_name: "AuthUpdated",
             family_name: "User",
             sub: TEST_USER_ID,
-            picture: "https://example.com/auth-updated.png",
+            picture: longPictureUrl,
           },
         },
       });
       try {
         const result = await googleAuth2("valid-access-token");
-        if (result.user.givenName !== "AuthUpdated") {
-          throw new Error("googleAuth2 did not update existing user givenName");
+        if (result.user.givenName !== "AuthUpdated" || result.user.pictureUrl !== longPictureUrl) {
+          throw new Error("googleAuth2 did not persist updated user givenName or >120-char pictureUrl");
         }
-        console.log("✓ googleAuth2 (existing DLSU user) -> updated user + JWT");
+        console.log("✓ googleAuth2 (existing DLSU user, >120-char pictureUrl) -> updated user + JWT");
       } finally {
         globalThis.fetch = restore;
       }

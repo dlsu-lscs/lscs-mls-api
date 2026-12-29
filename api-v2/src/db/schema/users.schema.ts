@@ -24,6 +24,6 @@ export const users = pgTable("users", {
     .unique(),
 
   pictureUrl: varchar("picture_url", {
-    length: 120,
+    length: 2048,
   }),
 });
