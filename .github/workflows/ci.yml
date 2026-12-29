@@ -1,0 +1,473 @@
+---
+name: CI — api-v2 build, security & container checks
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions: {}
+
+jobs:
+  api-checks:
+    name: Build, typecheck, tests & audit (api-v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-ephemeral-local-only
+          POSTGRES_DB: mls_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ci -d mls_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    defaults:
+      run:
+        working-directory: api-v2
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: api-v2/package-lock.json
+
+      - name: Install dependencies (no lifecycle scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Run unit tests (CORS, OAuth/DLSU, CSRF, scraper guards)
+        run: |
+          npm run test:cors
+          npm run test:unit
+
+      - name: Run database & auth regression tests (PostgreSQL 18)
+        env:
+          DB_URL: postgresql://ci:ci-ephemeral-local-only@127.0.0.1:5432/mls_ci
+          JWT_SECRET: ci-only-ephemeral-jwt-secret-not-prod-32bytes
+        run: |
+          npm run db:migrate
+          npm run test:auth
+          npm run test:user
+          npm run test:course
+          npm run test:selected-courses
+
+      - name: Compile TypeScript (dist/index.js)
+        run: |
+          npm run build
+          test -f dist/index.js
+
+  secret-scan:
+    name: Secret scan (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks v8.30.1 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+
+      - name: Scan repository git history
+        run: /tmp/gitleaks git --redact --exit-code 1 .
+
+  container-verify:
+    name: Container build, migrations, recovery & Trivy scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate dev and staging Compose configs
+        run: |
+          set -euo pipefail
+          POSTGRES_USER=ci POSTGRES_PASSWORD=ci-placeholder DB_URL=postgresql://ci:ci@postgres:5432/mls \
+            JWT_SECRET=ci-placeholder CORS_ORIGINS=https://mls.example.test \
+            API_IMAGE=ghcr.io/dlsu-lscs/lscs-mls-api:placeholder \
+            docker compose -f deploy/docker-compose.dev.yml config -q
+          POSTGRES_USER=ci POSTGRES_PASSWORD=ci-placeholder DB_URL=postgresql://ci:ci@postgres:5432/mls \
+            JWT_SECRET=ci-placeholder CORS_ORIGINS=https://mls.example.test \
+            GOOGLE_CLIENT_ID=ci-id GOOGLE_CLIENT_SECRET=ci-secret \
+            GOOGLE_REDIRECT_URI=https://api.example.test/auth/google/callback \
+            API_IMAGE=ghcr.io/dlsu-lscs/lscs-mls-api:placeholder \
+            docker compose -f deploy/docker-compose.staging.yml config -q
+          echo "Both Compose configs validated cleanly."
+
+      - name: Verify root Dockerfile fails closed without API_TARGET
+        run: |
+          set -euo pipefail
+          if docker build -t lscs-mls-api:should-fail . >/tmp/unset-build.log 2>&1; then
+            echo "::error::Root Dockerfile must fail closed when API_TARGET is unset"
+            exit 1
+          fi
+          echo "Root Dockerfile correctly failed closed without API_TARGET."
+
+      - name: Build hardened api-v2 images (standalone & root target)
+        run: |
+          docker build -t lscs-mls-api:ci api-v2
+          docker build --build-arg API_TARGET=api-v2 -t lscs-mls-api:root-ci .
+
+      - name: Verify fail-closed startup (missing JWT_SECRET & invalid CORS_ORIGINS)
+        run: |
+          set -euo pipefail
+          if docker run --rm -e DB_URL="postgresql://ci:ci@127.0.0.1:5432/mls" lscs-mls-api:ci >/tmp/no-secret.log 2>&1; then
+            echo "::error::Container must exit non-zero when JWT_SECRET is missing"
+            exit 1
+          fi
+          if docker run --rm -e DB_URL="postgresql://ci:ci@127.0.0.1:5432/mls" -e JWT_SECRET="x" -e CORS_ORIGINS="*" lscs-mls-api:ci >/tmp/bad-cors.log 2>&1; then
+            echo "::error::Container must exit non-zero when CORS_ORIGINS is wildcard *"
+            exit 1
+          fi
+          echo "Fail-closed startup checks passed."
+
+      - name: Verify migrations, PG18 persistence, hardening, authz, OAuth CSRF & DB recovery
+        run: |
+          set -euo pipefail
+          NET="mls-api-ci-net"
+          PG="mls-api-ci-pg"
+          PG_VOL="mls-api-ci-pgdata"
+          API="mls-api-ci-app"
+          PG_PASS="ci-ephemeral-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          JWT_SEC="ci-jwt-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          DB_URL="postgresql://ci:${PG_PASS}@${PG}:5432/mls"
+
+          cleanup() {
+            docker rm -f "${API}" "${PG}" >/dev/null 2>&1 || true
+            docker network rm "${NET}" >/dev/null 2>&1 || true
+            docker volume rm "${PG_VOL}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker network create "${NET}" >/dev/null
+          docker volume create "${PG_VOL}" >/dev/null
+          docker run -d \
+            --name "${PG}" \
+            --network "${NET}" \
+            -v "${PG_VOL}:/var/lib/postgresql" \
+            -e POSTGRES_USER=ci \
+            -e POSTGRES_PASSWORD="${PG_PASS}" \
+            -e POSTGRES_DB=mls \
+            postgres:18-alpine >/dev/null
+
+          for i in $(seq 1 30); do
+            if docker exec "${PG}" psql -U ci -d mls -c 'SELECT 1' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "=== Migration status does not create a tracking table ==="
+          docker run --rm --network "${NET}" -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs --status
+          test "$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT to_regclass('schema_migrations') IS NULL;")" = "t"
+          echo "=== Reject untracked existing schema without changing it ==="
+          docker exec "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 -c 'CREATE TABLE users (uid integer PRIMARY KEY); INSERT INTO users VALUES (123);'
+          if docker run --rm --network "${NET}" -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs; then
+            echo "::error::Migration accepted an untracked existing schema"
+            exit 1
+          fi
+          test "$(docker exec "${PG}" psql -U ci -d mls -tAc 'SELECT uid FROM users;')" = "123"
+          test "$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT to_regclass('schema_migrations') IS NULL;")" = "t"
+          docker exec "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 -c 'DROP TABLE users;'
+          echo "=== Reproducible migrations: fresh, idempotent re-run, status ==="
+          docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs
+          docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs
+          docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs --status
+
+          echo "=== PostgreSQL 18 volume persistence across container recreation ==="
+          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 <<'SQL'
+            INSERT INTO users (email, given_name, family_name, user_id) VALUES
+              ('persist@dlsu.edu.ph', 'Persist', 'Check', 'google-persist-check');
+          SQL
+          docker rm -f "${PG}" >/dev/null
+          docker run -d \
+            --name "${PG}" \
+            --network "${NET}" \
+            -v "${PG_VOL}:/var/lib/postgresql" \
+            -e POSTGRES_USER=ci \
+            -e POSTGRES_PASSWORD="${PG_PASS}" \
+            -e POSTGRES_DB=mls \
+            postgres:18-alpine >/dev/null
+          for i in $(seq 1 30); do
+            if docker exec "${PG}" psql -U ci -d mls -c 'SELECT 1' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          persisted_email="$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT email FROM users WHERE user_id = 'google-persist-check';")"
+          persisted_mig="$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT count(*) FROM schema_migrations WHERE filename = '0000_initial.sql';")"
+          echo "PG18 recreation check: email=${persisted_email} migrations=${persisted_mig}"
+          test "${persisted_email}" = "persist@dlsu.edu.ph"
+          test "${persisted_mig}" = "1"
+          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 -c "TRUNCATE TABLE users RESTART IDENTITY CASCADE;"
+
+          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 <<'SQL'
+            INSERT INTO users (email, given_name, family_name, user_id) VALUES
+              ('u1@dlsu.edu.ph', 'User', 'One', 'google-sub-1'),
+              ('u2@dlsu.edu.ph', 'User', 'Two', 'google-sub-2');
+            INSERT INTO courses (course_name, section, modality, term, campus) VALUES
+              ('CSARCH1', 'S11', 'F2F', 'Term 1', 'Manila');
+            INSERT INTO selected_courses (course_id, user_id) VALUES (1, 2);
+          SQL
+
+          docker run -d \
+            --name "${API}" \
+            --network "${NET}" \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" \
+            -e JWT_SECRET="${JWT_SEC}" \
+            -e CORS_ORIGINS="https://mls-dev.dlsu-lscs.org" \
+            -e ENABLE_COURSE_SCRAPER="false" \
+            --health-interval=3s \
+            --health-timeout=3s \
+            --health-start-period=2s \
+            --health-retries=3 \
+            lscs-mls-api:ci >/dev/null
+
+          echo "=== Waiting for 5 consecutive successful health probes ==="
+          probes_ok=0
+          for attempt in $(seq 1 30); do
+            state="$(docker inspect --format '{{.State.Health.Status}}|{{.RestartCount}}|{{len .State.Health.Log}}' "${API}")"
+            status="${state%%|*}"
+            rest="${state#*|}"
+            restarts="${rest%%|*}"
+            log_len="${rest#*|}"
+            echo "attempt=${attempt} status=${status} restarts=${restarts} log_len=${log_len}"
+            if [ "${restarts}" != "0" ]; then
+              echo "::error::Container restarted (${restarts})"
+              docker logs "${API}" || true
+              exit 1
+            fi
+            if [ "${status}" = "healthy" ] && [ "${log_len}" -ge 5 ]; then
+              fail_count="$(docker inspect --format '{{range .State.Health.Log}}{{.ExitCode}}{{"\n"}}{{end}}' "${API}" | awk 'NF && $0 != "0" {c++} END {print c+0}')"
+              if [ "${fail_count}" = "0" ]; then
+                probes_ok=1
+                break
+              fi
+            fi
+            sleep 2
+          done
+
+          if [ "${probes_ok}" != "1" ]; then
+            echo "::error::Did not observe 5 consecutive healthy probes without restarts"
+            docker logs "${API}" || true
+            exit 1
+          fi
+
+          echo "=== Runtime hardening checks ==="
+          uid_out="$(docker exec "${API}" id)"
+          echo "id=${uid_out}"
+          case "${uid_out}" in
+            "uid=1000(node)"*) ;;
+            *) echo "::error::Expected uid=1000(node), got: ${uid_out}"; exit 1 ;;
+          esac
+          docker exec "${API}" sh -c 'test ! -e /usr/local/lib/node_modules/npm && test ! -e /usr/local/lib/node_modules/corepack && test ! -e /app/node_modules/tsx && test ! -e /app/node_modules/ph'
+          docker exec "${API}" sh -c 'apk list -I busybox busybox-binsh ssl_client'
+          echo "node=$(docker exec "${API}" node -v)"
+
+          echo "=== Health, CORS, OAuth CSRF, scraper, authz & IDOR checks ==="
+          docker exec -e JWT_SEC="${JWT_SEC}" "${API}" node -e '
+            const crypto = require("crypto");
+            const assert = require("assert");
+            const b64u = (v) => Buffer.from(v).toString("base64url");
+            const signHS256 = (payload, secret) => {
+              const h = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+              const p = b64u(JSON.stringify(payload));
+              const sig = crypto.createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url");
+              return `${h}.${p}.${sig}`;
+            };
+            const algNone = (payload) => `${b64u(JSON.stringify({ alg: "none", typ: "JWT" }))}.${b64u(JSON.stringify(payload))}.`;
+            const base = "http://127.0.0.1:3000";
+            const req = (path, opts = {}) => fetch(base + path, opts);
+            const u1Token = signHS256({ userId: "google-sub-1", email: "u1@dlsu.edu.ph", uid: 1 }, process.env.JWT_SEC);
+            const badToken = signHS256({ userId: "google-sub-1" }, "wrong-secret");
+            const noneToken = algNone({ userId: "google-sub-1" });
+            (async () => {
+              assert.strictEqual((await req("/health/live")).status, 200, "/health/live");
+              assert.strictEqual((await req("/health")).status, 200, "/health");
+              assert.strictEqual((await req("/courses/terms")).status, 200, "/courses/terms");
+
+              // CORS preflight allows configured origin & DELETE method; rejects evil origin
+              const preOk = await req("/users/1/courses/1", {
+                method: "OPTIONS",
+                headers: { origin: "https://mls-dev.dlsu-lscs.org", "access-control-request-method": "DELETE" },
+              });
+              assert.strictEqual(preOk.headers.get("access-control-allow-origin"), "https://mls-dev.dlsu-lscs.org", "CORS allow origin");
+              assert.ok((preOk.headers.get("access-control-allow-methods") || "").includes("DELETE"), "CORS allow DELETE");
+              const preBad = await req("/courses/terms", { headers: { origin: "https://evil.example" } });
+              assert.strictEqual(preBad.headers.get("access-control-allow-origin"), null, "CORS reject evil origin");
+
+              // OAuth callback fails closed without matching CSRF state cookie
+              assert.strictEqual((await req("/auth/google/callback?code=fake")).status, 403, "callback missing state");
+              assert.strictEqual((await req("/auth/google/callback?code=fake&state=abc", { headers: { cookie: "mls_oauth_state=xyz" } })).status, 403, "callback mismatched state");
+              // OAuth token exchange fails closed with 503 when GOOGLE_CLIENT_ID is unset
+              assert.strictEqual((await req("/auth/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: "fake" }) })).status, 503, "POST /auth/google missing GOOGLE_CLIENT_ID");
+
+              // Unauthenticated must be 401
+              for (const [m, p] of [
+                ["GET", "/users"],
+                ["POST", "/users"],
+                ["GET", "/users/1"],
+                ["PUT", "/users/1"],
+                ["DELETE", "/users/1"],
+                ["POST", "/courses/fetch"],
+                ["DELETE", "/users/1/courses/1"],
+              ]) {
+                const r = await req(p, { method: m, headers: m === "POST" || m === "PUT" ? { "content-type": "application/json" } : {}, body: m === "POST" || m === "PUT" ? "{}" : undefined });
+                assert.strictEqual(r.status, 401, `Unauth ${m} ${p} got ${r.status}`);
+              }
+
+              // Forged tokens must be 401
+              assert.strictEqual((await req("/users/1", { headers: { authorization: `Bearer ${noneToken}` } })).status, 401, "alg:none");
+              assert.strictEqual((await req("/users/1", { headers: { authorization: `Bearer ${badToken}` } })).status, 401, "wrong secret");
+
+              // Authenticated user 1
+              const h1 = { authorization: `Bearer ${u1Token}` };
+              assert.strictEqual((await req("/users", { headers: h1 })).status, 403, "GET /users");
+              assert.strictEqual((await req("/users", { method: "POST", headers: { ...h1, "content-type": "application/json" }, body: "{}" })).status, 403, "POST /users");
+              assert.strictEqual((await req("/users/2", { headers: h1 })).status, 403, "IDOR GET /users/2");
+              assert.strictEqual((await req("/users/2", { method: "PUT", headers: { ...h1, "content-type": "application/json" }, body: JSON.stringify({ givenName: "x" }) })).status, 403, "IDOR PUT /users/2");
+              assert.strictEqual((await req("/users/2", { method: "DELETE", headers: h1 })).status, 403, "IDOR DELETE /users/2");
+              assert.strictEqual((await req("/users/2/courses/1", { method: "DELETE", headers: h1 })).status, 403, "IDOR DELETE /users/2/courses/1");
+              assert.strictEqual((await req("/courses/fetch", { method: "POST", headers: { ...h1, "content-type": "application/json" }, body: "{}" })).status, 503, "scraper disabled");
+              assert.strictEqual((await req("/users/abc", { headers: h1 })).status, 400, "invalid id");
+              assert.strictEqual((await req("/users/1", { headers: h1 })).status, 200, "self GET /users/1");
+              assert.strictEqual((await req("/users/1/courses", { headers: h1 })).status, 200, "self GET /users/1/courses");
+              console.log("All authz, IDOR, JWT, CORS, OAuth CSRF, scraper, and health assertions passed.");
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
+          echo "=== Database failure & automatic recovery test ==="
+          docker stop "${PG}" >/dev/null
+          sleep 2
+          docker exec "${API}" node -e '
+            (async () => {
+              const live = await fetch("http://127.0.0.1:3000/health/live");
+              const ready = await fetch("http://127.0.0.1:3000/health");
+              if (live.status !== 200) throw new Error("Expected /health/live 200 during DB outage, got " + live.status);
+              if (ready.status !== 503) throw new Error("Expected /health 503 during DB outage, got " + ready.status);
+              console.log("Outage check passed: /health/live=200 /health=503");
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+          docker start "${PG}" >/dev/null
+          recovered=0
+          for i in $(seq 1 30); do
+            if docker exec "${API}" node -e 'fetch("http://127.0.0.1:3000/health").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then
+              recovered=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${recovered}" != "1" ]; then
+            echo "::error::API failed to recover /health=200 after Postgres restarted"
+            exit 1
+          fi
+          restarts_after="$(docker inspect --format '{{.RestartCount}}' "${API}")"
+          echo "DB recovery passed: /health=200 restarts=${restarts_after}"
+          test "${restarts_after}" = "0"
+
+      - name: Verify liveness under prolonged PostgreSQL outage in isolated Swarm
+        run: |
+          set -euo pipefail
+          # GitHub-hosted ephemeral runner only; never run this on the shared VPS.
+          test "$(docker info --format '{{.Swarm.LocalNodeState}}')" = "inactive"
+          advertise_ip="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+          test -n "$advertise_ip"
+          docker swarm init --advertise-addr "$advertise_ip"
+          NET=mls-swarm-ci-net
+          PG=mls-swarm-ci-pg
+          API=mls-swarm-ci-api
+          cleanup() {
+            docker service rm "$API" >/dev/null 2>&1 || true
+            docker rm -f "$PG" >/dev/null 2>&1 || true
+            docker network rm "$NET" >/dev/null 2>&1 || true
+            docker swarm leave --force >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create --driver overlay --attachable "$NET"
+          PG_PASS="ci-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          JWT_SEC="ci-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          docker run -d --name "$PG" --network "$NET" -e POSTGRES_USER=ci -e POSTGRES_PASSWORD="$PG_PASS" -e POSTGRES_DB=mls postgres:18-alpine
+          for i in $(seq 1 60); do
+            if docker exec "$PG" psql -U ci -d mls -tAc 'SELECT 1' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker run --rm --network "$NET" -e "DB_URL=postgresql://ci:${PG_PASS}@${PG}:5432/mls" lscs-mls-api:ci node scripts/migrate.mjs
+          docker service create --detach=true --no-resolve-image --name "$API" --network "$NET" \
+            --env "DB_URL=postgresql://ci:${PG_PASS}@${PG}:5432/mls" --env "JWT_SECRET=$JWT_SEC" \
+            --env "CORS_ORIGINS=https://mls.example.test" --health-interval 3s --health-timeout 3s \
+            --health-start-period 2s --health-retries 3 lscs-mls-api:ci
+          cid=""
+          for i in $(seq 1 60); do
+            candidate="$(docker ps -q --filter "label=com.docker.swarm.service.name=$API" | head -n 1)"
+            if [ -n "$candidate" ] && [ "$(docker inspect --format '{{.State.Health.Status}}' "$candidate")" = healthy ] && \
+              docker exec "$candidate" node -e 'fetch("http://127.0.0.1:3000/health").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then
+              cid="$candidate"; break
+            fi
+            sleep 1
+          done
+          test -n "$cid"
+          docker stop "$PG"
+          # Longer than three health intervals; the original task must survive.
+          sleep 18
+          test "$(docker ps -q --filter "label=com.docker.swarm.service.name=$API")" = "$cid"
+          test "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" = healthy
+          docker exec "$cid" node -e 'Promise.all([fetch("http://127.0.0.1:3000/health/live"),fetch("http://127.0.0.1:3000/health")]).then(([a,b])=>process.exit(a.status===200&&b.status===503?0:1)).catch(()=>process.exit(1))'
+          docker start "$PG"
+          recovered=0
+          for i in $(seq 1 60); do
+            if docker exec "$cid" node -e 'fetch("http://127.0.0.1:3000/health").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then recovered=1; break; fi
+            sleep 1
+          done
+          test "$recovered" = 1
+          test "$(docker ps -q --filter "label=com.docker.swarm.service.name=$API")" = "$cid"
+          echo "Swarm retained the same API task through the DB outage and recovery."
+
+      - name: Install Trivy v0.70.0 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.70.0/trivy_0.70.0_Linux-64bit.tar.gz"
+          echo "8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9  /tmp/trivy.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          chmod +x /tmp/trivy
+
+      - name: Scan final hardened image with Trivy
+        run: /tmp/trivy image --severity HIGH,CRITICAL --exit-code 1 --no-progress lscs-mls-api:ci

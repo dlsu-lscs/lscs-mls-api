@@ -1,149 +1,151 @@
 import Fastify from "fastify";
 import cors from "@fastify/cors";
+import jwt from "jsonwebtoken";
+import { getJwtSecret } from "../src/middlewares/auth.middleware.js";
 import userRoutes from "../src/routes/user.routes.js";
+import { createUser, deleteUser } from "../src/services/user.service.js";
+
+function signTestJwt(userId: string, email: string, uid: number): string {
+  return jwt.sign({ userId, email, uid }, getJwtSecret(), {
+    algorithm: "HS256",
+    expiresIn: "1h",
+  });
+}
 
 export async function runUserControllerTests() {
   console.log("=========================================");
   console.log("  RUNNING USER CONTROLLER / ROUTE TESTS");
   console.log("=========================================\n");
 
-  // Build isolated Fastify instance using app.inject() (no open ports needed)
   const app = Fastify({ logger: false });
   await app.register(cors);
   await app.register(userRoutes, { prefix: "/users" });
   await app.ready();
 
+  let user1Id: number | null = null;
+  let user2Id: number | null = null;
+
   try {
-    // 1. GET /users (initially empty or existing list)
-    const resGetInitial = await app.inject({
-      method: "GET",
-      url: "/users",
-    });
-    if (resGetInitial.statusCode !== 200) {
-      throw new Error(`GET /users failed with status ${resGetInitial.statusCode}`);
-    }
-    console.log("✓ GET /users -> 200 OK");
-
-    // 2. POST /users (Create User)
-    const newUser = {
-      email: "ctrl.test@example.com",
+    // Seed two users directly (POST /users fails closed pending admin role).
+    const u1 = await createUser({
+      email: "ctrl.test1@dlsu.edu.ph",
       givenName: "CtrlTest",
-      familyName: "User",
+      familyName: "One",
       userId: "ctrl-user-001",
-      pictureUrl: "https://example.com/ctrl.png",
-    };
-
-    const resPost = await app.inject({
-      method: "POST",
-      url: "/users",
-      payload: newUser,
+      pictureUrl: "https://example.com/ctrl1.png",
     });
-    if (resPost.statusCode !== 201) {
-      throw new Error(`POST /users failed: ${resPost.body}`);
-    }
-    const createdUser = JSON.parse(resPost.body);
-    if (!createdUser.id || createdUser.userId !== newUser.userId) {
-      throw new Error("POST /users returned unexpected response payload");
-    }
-    console.log("✓ POST /users -> 201 Created (ID:", createdUser.id, ")");
-
-    // 3. POST /users duplicate (Conflict check)
-    const resPostDup = await app.inject({
-      method: "POST",
-      url: "/users",
-      payload: newUser,
+    const u2 = await createUser({
+      email: "ctrl.test2@dlsu.edu.ph",
+      givenName: "CtrlTest",
+      familyName: "Two",
+      userId: "ctrl-user-002",
+      pictureUrl: "https://example.com/ctrl2.png",
     });
-    if (resPostDup.statusCode !== 409) {
-      throw new Error(`Expected 409 Conflict for duplicate user, got ${resPostDup.statusCode}`);
+    if (!u1 || !u2) {
+      throw new Error("Failed to seed test users");
     }
-    console.log("✓ POST /users (duplicate) -> 409 Conflict");
+    user1Id = u1.id;
+    user2Id = u2.id;
+    const h1 = { authorization: `Bearer ${signTestJwt(u1.userId, u1.email ?? "", u1.id)}` };
 
-    // 4. GET /users/:id (Found)
-    const resGetById = await app.inject({
-      method: "GET",
-      url: `/users/${createdUser.id}`,
-    });
-    if (resGetById.statusCode !== 200) {
-      throw new Error(`GET /users/:id failed with status ${resGetById.statusCode}`);
+    // 1. Unauthenticated requests -> 401
+    for (const [method, url] of [
+      ["GET", "/users"],
+      ["POST", "/users"],
+      ["GET", `/users/${u1.id}`],
+      ["PUT", `/users/${u1.id}`],
+      ["DELETE", `/users/${u1.id}`],
+    ] as const) {
+      const res = await app.inject({ method, url, payload: method === "POST" || method === "PUT" ? {} : undefined });
+      if (res.statusCode !== 401) {
+        throw new Error(`Expected 401 for unauthenticated ${method} ${url}, got ${res.statusCode}`);
+      }
     }
-    console.log("✓ GET /users/:id -> 200 OK");
+    console.log("✓ unauthenticated /users* -> 401 Unauthorized");
 
-    // 5. GET /users/:id (Invalid ID format)
-    const resGetInvalidId = await app.inject({
-      method: "GET",
-      url: "/users/abc-not-a-number",
-    });
-    if (resGetInvalidId.statusCode !== 400) {
-      throw new Error(`Expected 400 Bad Request for non-numeric ID, got ${resGetInvalidId.statusCode}`);
+    // 2. Authenticated enumeration & direct user creation -> 403 fail-closed
+    const resList = await app.inject({ method: "GET", url: "/users", headers: h1 });
+    if (resList.statusCode !== 403) {
+      throw new Error(`Expected 403 for GET /users, got ${resList.statusCode}`);
+    }
+    const resPost = await app.inject({ method: "POST", url: "/users", headers: h1, payload: {} });
+    if (resPost.statusCode !== 403) {
+      throw new Error(`Expected 403 for POST /users, got ${resPost.statusCode}`);
+    }
+    console.log("✓ GET /users & POST /users -> 403 Forbidden (fail-closed)");
+
+    // 3. Cross-user IDOR attempts -> 403
+    for (const [method, url, payload] of [
+      ["GET", `/users/${u2.id}`, undefined],
+      ["PUT", `/users/${u2.id}`, { givenName: "Tampered" }],
+      ["DELETE", `/users/${u2.id}`, undefined],
+    ] as const) {
+      const res = await app.inject({ method, url, headers: h1, payload });
+      if (res.statusCode !== 403) {
+        throw new Error(`Expected 403 for IDOR ${method} ${url}, got ${res.statusCode}`);
+      }
+    }
+    console.log("✓ cross-user GET/PUT/DELETE /users/:otherId -> 403 Forbidden");
+
+    // 4. Invalid ID format -> 400
+    const resInvalidId = await app.inject({ method: "GET", url: "/users/abc-not-a-number", headers: h1 });
+    if (resInvalidId.statusCode !== 400) {
+      throw new Error(`Expected 400 for non-numeric ID, got ${resInvalidId.statusCode}`);
     }
     console.log("✓ GET /users/abc -> 400 Bad Request");
 
-    // 6. GET /users/:id (Not Found)
-    const resGetNotFound = await app.inject({
-      method: "GET",
-      url: "/users/999999",
-    });
-    if (resGetNotFound.statusCode !== 404) {
-      throw new Error(`Expected 404 Not Found, got ${resGetNotFound.statusCode}`);
+    // 5. Self GET /users/:id -> 200
+    const resSelfGet = await app.inject({ method: "GET", url: `/users/${u1.id}`, headers: h1 });
+    if (resSelfGet.statusCode !== 200) {
+      throw new Error(`GET /users/:id failed with status ${resSelfGet.statusCode}`);
     }
-    console.log("✓ GET /users/999999 -> 404 Not Found");
+    console.log("✓ self GET /users/:id -> 200 OK");
 
-    // 7. PUT /users/:id (Update User)
+    // 6. Self PUT /users/:id -> 200
     const resPut = await app.inject({
       method: "PUT",
-      url: `/users/${createdUser.id}`,
+      url: `/users/${u1.id}`,
+      headers: h1,
       payload: { givenName: "UpdatedCtrlName" },
     });
-    if (resPut.statusCode !== 200) {
+    if (resPut.statusCode !== 200 || JSON.parse(resPut.body).givenName !== "UpdatedCtrlName") {
       throw new Error(`PUT /users/:id failed: ${resPut.body}`);
     }
-    const updatedUser = JSON.parse(resPut.body);
-    if (updatedUser.givenName !== "UpdatedCtrlName") {
-      throw new Error("PUT /users/:id failed to update givenName");
-    }
-    console.log("✓ PUT /users/:id -> 200 OK (updated givenName)");
+    console.log("✓ self PUT /users/:id -> 200 OK");
 
-    // 8. PUT /users/:id with empty payload (Validation check)
-    const resPutEmpty = await app.inject({
-      method: "PUT",
-      url: `/users/${createdUser.id}`,
-      payload: {},
-    });
+    // 7. Self PUT /users/:id (empty payload) -> 400
+    const resPutEmpty = await app.inject({ method: "PUT", url: `/users/${u1.id}`, headers: h1, payload: {} });
     if (resPutEmpty.statusCode !== 400) {
-      throw new Error(`Expected 400 Bad Request for empty update payload, got ${resPutEmpty.statusCode}`);
+      throw new Error(`Expected 400 for empty update payload, got ${resPutEmpty.statusCode}`);
     }
-    console.log("✓ PUT /users/:id (empty body) -> 400 Bad Request");
+    console.log("✓ self PUT /users/:id (empty body) -> 400 Bad Request");
 
-    // 9. DELETE /users/:id (Success)
-    const resDelete = await app.inject({
-      method: "DELETE",
-      url: `/users/${createdUser.id}`,
-    });
+    // 8. Self DELETE /users/:id -> 200; subsequent self GET -> 403 (user no longer exists)
+    const resDelete = await app.inject({ method: "DELETE", url: `/users/${u1.id}`, headers: h1 });
     if (resDelete.statusCode !== 200) {
       throw new Error(`DELETE /users/:id failed with status ${resDelete.statusCode}`);
     }
-    console.log("✓ DELETE /users/:id -> 200 OK");
-
-    // 10. DELETE /users/:id (Not Found / Already Deleted)
-    const resDeleteNotFound = await app.inject({
-      method: "DELETE",
-      url: `/users/${createdUser.id}`,
-    });
-    if (resDeleteNotFound.statusCode !== 404) {
-      throw new Error(`Expected 404 Not Found on second delete, got ${resDeleteNotFound.statusCode}`);
+    user1Id = null;
+    const resAfterDelete = await app.inject({ method: "DELETE", url: `/users/${u1.id}`, headers: h1 });
+    if (resAfterDelete.statusCode !== 403) {
+      throw new Error(`Expected 403 after self deletion, got ${resAfterDelete.statusCode}`);
     }
-    console.log("✓ DELETE /users/:id (already deleted) -> 404 Not Found");
+    console.log("✓ self DELETE /users/:id -> 200 OK (subsequent access -> 403)");
 
-    await app.close();
     console.log("\n✅ ALL USER CONTROLLER TESTS PASSED!\n");
   } catch (error) {
-    await app.close();
     console.error("\n❌ USER CONTROLLER TEST FAILED:", error);
     throw error;
+  } finally {
+    if (user1Id !== null) await deleteUser(user1Id).catch(() => {});
+    if (user2Id !== null) await deleteUser(user2Id).catch(() => {});
+    await app.close();
   }
 }
 
-// Standalone execution support
-if (process.argv[1]?.endsWith("user.controller.test.ts") || process.argv[1]?.endsWith("user.controller.test.js")) {
+if (
+  process.argv[1]?.endsWith("user.controller.test.ts") ||
+  process.argv[1]?.endsWith("user.controller.test.js")
+) {
   runUserControllerTests().catch(() => process.exit(1));
 }

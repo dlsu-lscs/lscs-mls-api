@@ -1,0 +1,94 @@
+---
+name: Publish immutable api-v2 image (GHCR)
+
+# Manual-only publishing workflow. Does NOT run on push/PR and NEVER deploys.
+# Publishes ONLY immutable commit-tagged images (never `latest`) after Trivy passes.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target nonproduction label (dev or staging)'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Build, scan & publish immutable api-v2 image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute immutable image reference
+        id: meta
+        env:
+          INPUT_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          case "${INPUT_ENV}" in
+            dev|staging) ;;
+            *) echo "::error::Only dev or staging nonproduction labels are allowed."; exit 1 ;;
+          esac
+          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-12)"
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_TAG="${INPUT_ENV}-sha-${SHORT_SHA}"
+          echo "repo=${IMAGE_REPO}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "ref=${IMAGE_REPO}:${IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build hardened api-v2 image
+        run: docker build -t "${{ steps.meta.outputs.ref }}" api-v2
+
+      - name: Install Trivy v0.70.0 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.70.0/trivy_0.70.0_Linux-64bit.tar.gz"
+          echo "8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9  /tmp/trivy.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          chmod +x /tmp/trivy
+
+      - name: Gate publish on Trivy scan (HIGH,CRITICAL)
+        run: /tmp/trivy image --severity HIGH,CRITICAL --exit-code 1 --no-progress "${{ steps.meta.outputs.ref }}"
+
+      - name: Log in to GHCR (built-in Docker CLI, least privilege)
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Push immutable tag and verify remote digest
+        run: |
+          set -euo pipefail
+          REF="${{ steps.meta.outputs.ref }}"
+          REPO="${{ steps.meta.outputs.repo }}"
+          docker push "${REF}"
+          DIGEST="$(docker buildx imagetools inspect "${REF}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          test -n "${DIGEST}"
+          IMMUTABLE="${REPO}@${DIGEST}"
+          # Re-verify remote manifest resolves cleanly by exact digest.
+          docker buildx imagetools inspect "${IMMUTABLE}" >/dev/null
+          {
+            echo "### Published MLS API v2 Artifact"
+            echo "- **Source commit:** \`${GITHUB_SHA}\`"
+            echo "- **Environment label:** \`${{ inputs.environment }}\`"
+            echo "- **Tag:** \`${REF}\`"
+            echo "- **Immutable digest ref:** \`${IMMUTABLE}\`"
+            echo ""
+            echo "Deploy ONLY the immutable \`@sha256:\` reference above — never \`latest\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Verified immutable artifact: ${IMMUTABLE}"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io >/dev/null 2>&1 || true
