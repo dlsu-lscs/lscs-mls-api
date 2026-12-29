@@ -306,6 +306,7 @@ jobs:
 
           echo "=== Database failure & automatic recovery test ==="
           docker stop "${PG}" >/dev/null
+          sleep 2
           docker exec "${API}" node -e '
             (async () => {
               const live = await fetch("http://127.0.0.1:3000/health/live");
