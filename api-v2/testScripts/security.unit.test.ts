@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isAllowedDlsuAccount,
+  isValidGoogleTokenInfo,
   readCookie,
   safeEqualState,
   generateOAuthState,
@@ -51,6 +52,80 @@ describe('isAllowedDlsuAccount (Issue #40)', () => {
     for (const c of cases) {
       assert.equal(isAllowedDlsuAccount(c), false, `Expected rejection for ${JSON.stringify(c)}`);
     }
+  });
+});
+
+describe('isValidGoogleTokenInfo (audience, issuer, expiry, subject, domain)', () => {
+  const CLIENT_ID = 'mls-test-client.apps.googleusercontent.com';
+  const NOW = 1_800_000_000;
+  const validIdToken = {
+    iss: 'https://accounts.google.com',
+    aud: CLIENT_ID,
+    exp: String(NOW + 3600),
+    sub: 'google-sub-12345',
+    email: 'juan_delacruz@dlsu.edu.ph',
+    email_verified: 'true',
+    hd: 'dlsu.edu.ph',
+  };
+
+  it('accepts valid ID tokens (both Google issuers) and access tokens', () => {
+    assert.equal(
+      isValidGoogleTokenInfo(validIdToken, CLIENT_ID, { requireIssuer: true, nowSeconds: NOW }),
+      true,
+    );
+    assert.equal(
+      isValidGoogleTokenInfo(
+        { ...validIdToken, iss: 'accounts.google.com' },
+        CLIENT_ID,
+        { requireIssuer: true, nowSeconds: NOW },
+      ),
+      true,
+    );
+    assert.equal(
+      isValidGoogleTokenInfo(
+        {
+          aud: CLIENT_ID,
+          expires_in: '3599',
+          sub: 'google-sub-12345',
+          email: 'juan_delacruz@dlsu.edu.ph',
+          email_verified: 'true',
+        },
+        CLIENT_ID,
+        { requireIssuer: false, nowSeconds: NOW },
+      ),
+      true,
+    );
+  });
+
+  it('rejects wrong audience, missing audience, bad/missing issuer, expired tokens, unverified email, non-DLSU domain, and missing subject', () => {
+    const cases: Array<{ payload: Record<string, unknown>; requireIssuer: boolean; reason: string }> = [
+      { payload: { ...validIdToken, aud: 'other-app.apps.googleusercontent.com' }, requireIssuer: true, reason: 'wrong aud' },
+      { payload: { ...validIdToken, aud: undefined }, requireIssuer: true, reason: 'missing aud' },
+      { payload: { ...validIdToken, iss: 'https://evil.example' }, requireIssuer: true, reason: 'wrong iss (id_token)' },
+      { payload: { ...validIdToken, iss: 'https://evil.example' }, requireIssuer: false, reason: 'wrong iss (access_token)' },
+      { payload: { ...validIdToken, iss: undefined }, requireIssuer: true, reason: 'missing iss when required' },
+      { payload: { ...validIdToken, exp: String(NOW - 1) }, requireIssuer: true, reason: 'expired exp' },
+      { payload: { ...validIdToken, exp: String(NOW) }, requireIssuer: true, reason: 'exp equals now' },
+      { payload: { ...validIdToken, exp: undefined, expires_in: '0' }, requireIssuer: false, reason: 'zero expires_in' },
+      { payload: { ...validIdToken, exp: undefined, expires_in: undefined }, requireIssuer: false, reason: 'missing expiry' },
+      { payload: { ...validIdToken, sub: '' }, requireIssuer: true, reason: 'empty sub' },
+      { payload: { ...validIdToken, sub: undefined }, requireIssuer: true, reason: 'missing sub' },
+      { payload: { ...validIdToken, email_verified: 'false' }, requireIssuer: true, reason: 'unverified email string false' },
+      { payload: { ...validIdToken, email: 'attacker@gmail.com' }, requireIssuer: true, reason: 'non-DLSU email' },
+      { payload: { ...validIdToken, hd: 'other.edu' }, requireIssuer: true, reason: 'mismatched hd' },
+    ];
+    for (const c of cases) {
+      assert.equal(
+        isValidGoogleTokenInfo(c.payload, CLIENT_ID, { requireIssuer: c.requireIssuer, nowSeconds: NOW }),
+        false,
+        `Expected rejection for ${c.reason}`,
+      );
+    }
+    assert.equal(
+      isValidGoogleTokenInfo(validIdToken, '', { requireIssuer: true, nowSeconds: NOW }),
+      false,
+      'Expected rejection for empty expectedClientId',
+    );
   });
 });
 

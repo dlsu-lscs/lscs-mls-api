@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import {
   ALLOWED_EMAIL_DOMAIN,
   AuthForbiddenError,
+  AuthUnavailableError,
   OAUTH_STATE_COOKIE,
   generateOAuthState,
   readCookie,
@@ -54,6 +55,9 @@ export async function handleAuthentication(
     return reply.code(200).send(result);
   } catch (error) {
     reply.log.error(error);
+    if (error instanceof AuthUnavailableError) {
+      return reply.code(503).send({ message: error.message });
+    }
     if (error instanceof AuthForbiddenError) {
       return reply.code(403).send({ message: error.message });
     }
@@ -104,17 +108,27 @@ export async function handleCallback(
       throw new AuthForbiddenError('Error on authentication.');
     }
 
-    const tokenData = (await tokenResponse.json()) as { access_token?: string };
-    const accessToken = tokenData.access_token;
+    const tokenData = (await tokenResponse.json()) as {
+      id_token?: string;
+      access_token?: string;
+    };
 
-    if (!accessToken) {
-      throw new AuthForbiddenError('Error on authentication.');
+    if (tokenData.id_token && typeof tokenData.id_token === "string") {
+      const result = await AuthService.googleAuthFromIdToken(tokenData.id_token);
+      return reply.code(200).send(result);
     }
 
-    const result = await AuthService.googleAuth2(accessToken);
-    return reply.code(200).send(result);
+    if (tokenData.access_token && typeof tokenData.access_token === "string") {
+      const result = await AuthService.googleAuth2(tokenData.access_token);
+      return reply.code(200).send(result);
+    }
+
+    throw new AuthForbiddenError('Error on authentication.');
   } catch (error) {
     reply.log.error(error);
+    if (error instanceof AuthUnavailableError) {
+      return reply.code(503).send({ message: error.message });
+    }
     if (error instanceof AuthForbiddenError) {
       return reply.code(403).send({ message: error.message });
     }

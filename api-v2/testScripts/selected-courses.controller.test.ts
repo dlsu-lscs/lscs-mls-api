@@ -10,11 +10,11 @@ let TEST_USER_UID: number;
 let TEST_COURSE_ID_1: number;
 let TEST_COURSE_ID_2: number;
 
-function generateTestToken(userId: number): string {
+function generateTestToken(userId: number, googleSub = "test-controller-user-001"): string {
   return jwt.sign(
-    { userId: `test-sub-${userId}`, email: "test@example.com", uid: userId },
+    { userId: googleSub, email: "test.controller@dlsu.edu.ph", uid: userId },
     process.env.JWT_SECRET as string,
-    { expiresIn: "1h" }
+    { algorithm: "HS256", expiresIn: "1h" }
   );
 }
 

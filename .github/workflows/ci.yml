@@ -16,6 +16,20 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-ephemeral-local-only
+          POSTGRES_DB: mls_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ci -d mls_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     defaults:
       run:
         working-directory: api-v2
@@ -42,6 +56,17 @@ jobs:
         run: |
           npm run test:cors
           npm run test:unit
+
+      - name: Run database & auth regression tests (PostgreSQL 18)
+        env:
+          DB_URL: postgresql://ci:ci-ephemeral-local-only@127.0.0.1:5432/mls_ci
+          JWT_SECRET: ci-only-ephemeral-jwt-secret-not-prod-32bytes
+        run: |
+          npm run db:migrate
+          npm run test:auth
+          npm run test:user
+          npm run test:course
+          npm run test:selected-courses
 
       - name: Compile TypeScript (dist/index.js)
         run: |
@@ -312,6 +337,8 @@ jobs:
               // OAuth callback fails closed without matching CSRF state cookie
               assert.strictEqual((await req("/auth/google/callback?code=fake")).status, 403, "callback missing state");
               assert.strictEqual((await req("/auth/google/callback?code=fake&state=abc", { headers: { cookie: "mls_oauth_state=xyz" } })).status, 403, "callback mismatched state");
+              // OAuth token exchange fails closed with 503 when GOOGLE_CLIENT_ID is unset
+              assert.strictEqual((await req("/auth/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: "fake" }) })).status, 503, "POST /auth/google missing GOOGLE_CLIENT_ID");
 
               // Unauthenticated must be 401
               for (const [m, p] of [

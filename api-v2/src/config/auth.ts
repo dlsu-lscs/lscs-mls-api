@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 
 export const ALLOWED_EMAIL_DOMAIN = "dlsu.edu.ph";
 export const OAUTH_STATE_COOKIE = "mls_oauth_state";
+export const GOOGLE_ALLOWED_ISSUERS = new Set([
+  "https://accounts.google.com",
+  "accounts.google.com",
+]);
 
 export interface GoogleUserInfoPayload {
   email?: unknown;
@@ -13,6 +17,22 @@ export interface GoogleUserInfoPayload {
   picture?: unknown;
 }
 
+export interface GoogleTokenInfoPayload extends GoogleUserInfoPayload {
+  aud?: unknown;
+  azp?: unknown;
+  iss?: unknown;
+  exp?: unknown;
+  expires_in?: unknown;
+}
+
+/**
+ * Normalizes `email_verified` as returned by Google's userinfo (boolean)
+ * or tokeninfo (boolean or `"true"` string). Anything else fails closed.
+ */
+function isEmailVerified(value: unknown): boolean {
+  return value === true || value === "true";
+}
+
 /**
  * Verifies that a Google userinfo payload represents a verified @dlsu.edu.ph account.
  * Fails closed when email is missing, malformed, unverified, on another domain,
@@ -22,7 +42,7 @@ export function isAllowedDlsuAccount(payload: GoogleUserInfoPayload): boolean {
   if (!payload || typeof payload.email !== "string") {
     return false;
   }
-  if (payload.email_verified !== true) {
+  if (!isEmailVerified(payload.email_verified)) {
     return false;
   }
 
@@ -42,6 +62,52 @@ export function isAllowedDlsuAccount(payload: GoogleUserInfoPayload): boolean {
   }
 
   return true;
+}
+
+/**
+ * Verifies a Google tokeninfo response (for either `id_token` or `access_token`).
+ * Enforces application audience (`aud`), issuer (`iss`, required for ID tokens),
+ * expiry (`exp` or positive `expires_in`), non-empty subject (`sub`), verified email,
+ * `@dlsu.edu.ph` domain, and matching `hd` claim when present.
+ */
+export function isValidGoogleTokenInfo(
+  payload: GoogleTokenInfoPayload,
+  expectedClientId: string,
+  options: { requireIssuer?: boolean; nowSeconds?: number } = {},
+): boolean {
+  if (!payload || !expectedClientId || expectedClientId.trim().length === 0) {
+    return false;
+  }
+
+  // Audience must match this application's Google OAuth client ID exactly.
+  if (typeof payload.aud !== "string" || payload.aud.trim() !== expectedClientId.trim()) {
+    return false;
+  }
+
+  // Issuer check: mandatory for ID tokens, validated whenever present for access tokens.
+  if (options.requireIssuer || payload.iss !== undefined) {
+    if (typeof payload.iss !== "string" || !GOOGLE_ALLOWED_ISSUERS.has(payload.iss.trim())) {
+      return false;
+    }
+  }
+
+  // Expiry check: require valid future `exp`, or positive `expires_in` for access tokens.
+  const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const exp = payload.exp !== undefined ? Number(payload.exp) : NaN;
+  const expiresIn = payload.expires_in !== undefined ? Number(payload.expires_in) : NaN;
+  const hasValidExp = Number.isFinite(exp) && exp > nowSeconds;
+  const hasValidExpiresIn =
+    !options.requireIssuer && Number.isFinite(expiresIn) && expiresIn > 0;
+  if (!hasValidExp && !hasValidExpiresIn) {
+    return false;
+  }
+
+  // Non-empty subject identifier.
+  if (typeof payload.sub !== "string" || payload.sub.trim().length === 0) {
+    return false;
+  }
+
+  return isAllowedDlsuAccount(payload);
 }
 
 /** Constant-time string comparison for OAuth CSRF state tokens. */
@@ -76,5 +142,13 @@ export class AuthForbiddenError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "AuthForbiddenError";
+  }
+}
+
+export class AuthUnavailableError extends Error {
+  readonly statusCode = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthUnavailableError";
   }
 }
