@@ -160,6 +160,7 @@ describe('OAuth CSRF state helpers', () => {
   it('reads named cookie accurately', () => {
     assert.equal(readCookie(`foo=bar; ${OAUTH_STATE_COOKIE}=abc123; baz=qux`, OAUTH_STATE_COOKIE), 'abc123');
     assert.equal(readCookie('other=1', OAUTH_STATE_COOKIE), null);
+    assert.equal(readCookie(`${OAUTH_STATE_COOKIE}=%E0%A4%A`, OAUTH_STATE_COOKIE), null);
     assert.equal(readCookie(undefined, OAUTH_STATE_COOKIE), null);
   });
 });
