@@ -129,7 +129,7 @@ jobs:
             postgres:18-alpine >/dev/null
 
           for i in $(seq 1 30); do
-            if docker exec "${PG}" pg_isready -U ci -d mls >/dev/null 2>&1; then
+            if docker exec "${PG}" psql -U ci -d mls -c 'SELECT 1' >/dev/null 2>&1; then
               break
             fi
             sleep 1
