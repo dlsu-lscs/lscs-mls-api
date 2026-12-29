@@ -11,7 +11,7 @@ permissions: {}
 
 jobs:
   api-checks:
-    name: Build, typecheck & audit (api-v2)
+    name: Build, typecheck, tests & audit (api-v2)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -37,6 +37,11 @@ jobs:
 
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
+
+      - name: Run unit tests (CORS, OAuth/DLSU, CSRF, scraper guards)
+        run: |
+          npm run test:cors
+          npm run test:unit
 
       - name: Compile TypeScript (dist/index.js)
         run: |
@@ -69,7 +74,7 @@ jobs:
         run: /tmp/gitleaks git --redact --exit-code 1 .
 
   container-verify:
-    name: Container build, authz, health & Trivy scan
+    name: Container build, migrations, recovery & Trivy scan
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -79,6 +84,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Validate dev and staging Compose configs
+        run: |
+          set -euo pipefail
+          POSTGRES_USER=ci POSTGRES_PASSWORD=ci-placeholder DB_URL=postgresql://ci:ci@postgres:5432/mls \
+            JWT_SECRET=ci-placeholder CORS_ORIGINS=https://mls.example.test \
+            API_IMAGE=ghcr.io/dlsu-lscs/lscs-mls-api:placeholder \
+            docker compose -f deploy/docker-compose.dev.yml config -q
+          POSTGRES_USER=ci POSTGRES_PASSWORD=ci-placeholder DB_URL=postgresql://ci:ci@postgres:5432/mls \
+            JWT_SECRET=ci-placeholder CORS_ORIGINS=https://mls.example.test \
+            GOOGLE_CLIENT_ID=ci-id GOOGLE_CLIENT_SECRET=ci-secret \
+            GOOGLE_REDIRECT_URI=https://api.example.test/auth/google/callback \
+            API_IMAGE=ghcr.io/dlsu-lscs/lscs-mls-api:placeholder \
+            docker compose -f deploy/docker-compose.staging.yml config -q
+          echo "Both Compose configs validated cleanly."
 
       - name: Verify root Dockerfile fails closed without API_TARGET
         run: |
@@ -94,27 +114,31 @@ jobs:
           docker build -t lscs-mls-api:ci api-v2
           docker build --build-arg API_TARGET=api-v2 -t lscs-mls-api:root-ci .
 
-      - name: Verify fail-closed startup without JWT_SECRET
+      - name: Verify fail-closed startup (missing JWT_SECRET & invalid CORS_ORIGINS)
         run: |
           set -euo pipefail
           if docker run --rm -e DB_URL="postgresql://ci:ci@127.0.0.1:5432/mls" lscs-mls-api:ci >/tmp/no-secret.log 2>&1; then
             echo "::error::Container must exit non-zero when JWT_SECRET is missing"
             exit 1
           fi
-          echo "Container correctly exited non-zero without JWT_SECRET."
+          if docker run --rm -e DB_URL="postgresql://ci:ci@127.0.0.1:5432/mls" -e JWT_SECRET="x" -e CORS_ORIGINS="*" lscs-mls-api:ci >/tmp/bad-cors.log 2>&1; then
+            echo "::error::Container must exit non-zero when CORS_ORIGINS is wildcard *"
+            exit 1
+          fi
+          echo "Fail-closed startup checks passed."
 
-      - name: Start isolated Postgres 18, verify health, authz, and IDOR checks
+      - name: Verify migrations, runtime hardening, authz, OAuth CSRF & DB recovery
         run: |
           set -euo pipefail
           NET="mls-api-ci-net"
           PG="mls-api-ci-pg"
           API="mls-api-ci-app"
-          API_NODB="mls-api-ci-nodb"
           PG_PASS="ci-ephemeral-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
           JWT_SEC="ci-jwt-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          DB_URL="postgresql://ci:${PG_PASS}@${PG}:5432/mls"
 
           cleanup() {
-            docker rm -f "${API}" "${API_NODB}" "${PG}" >/dev/null 2>&1 || true
+            docker rm -f "${API}" "${PG}" >/dev/null 2>&1 || true
             docker network rm "${NET}" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
@@ -134,11 +158,19 @@ jobs:
             fi
             sleep 1
           done
-          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 < api-v2/src/db/PostgreSQL-Translated.sql
+
+          echo "=== Reproducible migrations: fresh, idempotent re-run, status ==="
+          docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs
+          docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs
+          docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs --status
+
           docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 <<'SQL'
             INSERT INTO users (email, given_name, family_name, user_id) VALUES
-              ('u1@example.test', 'User', 'One', 'google-sub-1'),
-              ('u2@example.test', 'User', 'Two', 'google-sub-2');
+              ('u1@dlsu.edu.ph', 'User', 'One', 'google-sub-1'),
+              ('u2@dlsu.edu.ph', 'User', 'Two', 'google-sub-2');
             INSERT INTO courses (course_name, section, modality, term, campus) VALUES
               ('CSARCH1', 'S11', 'F2F', 'Term 1', 'Manila');
             INSERT INTO selected_courses (course_id, user_id) VALUES (1, 2);
@@ -147,9 +179,14 @@ jobs:
           docker run -d \
             --name "${API}" \
             --network "${NET}" \
-            -p 127.0.0.1:3000:3000 \
-            -e DB_URL="postgresql://ci:${PG_PASS}@${PG}:5432/mls" \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -e DB_URL="${DB_URL}" \
             -e JWT_SECRET="${JWT_SEC}" \
+            -e CORS_ORIGINS="https://mls-dev.dlsu-lscs.org" \
+            -e ENABLE_COURSE_SCRAPER="false" \
             --health-interval=3s \
             --health-timeout=3s \
             --health-start-period=2s \
@@ -197,7 +234,7 @@ jobs:
           docker exec "${API}" sh -c 'apk list -I busybox busybox-binsh ssl_client'
           echo "node=$(docker exec "${API}" node -v)"
 
-          echo "=== Health, public read, authz & IDOR checks ==="
+          echo "=== Health, CORS, OAuth CSRF, scraper, authz & IDOR checks ==="
           docker exec -e JWT_SEC="${JWT_SEC}" "${API}" node -e '
             const crypto = require("crypto");
             const assert = require("assert");
@@ -211,14 +248,27 @@ jobs:
             const algNone = (payload) => `${b64u(JSON.stringify({ alg: "none", typ: "JWT" }))}.${b64u(JSON.stringify(payload))}.`;
             const base = "http://127.0.0.1:3000";
             const req = (path, opts = {}) => fetch(base + path, opts);
-            const u1Token = signHS256({ userId: "google-sub-1" }, process.env.JWT_SEC);
+            const u1Token = signHS256({ userId: "google-sub-1", email: "u1@dlsu.edu.ph", uid: 1 }, process.env.JWT_SEC);
             const badToken = signHS256({ userId: "google-sub-1" }, "wrong-secret");
             const noneToken = algNone({ userId: "google-sub-1" });
             (async () => {
-              // Health & public read
               assert.strictEqual((await req("/health/live")).status, 200, "/health/live");
               assert.strictEqual((await req("/health")).status, 200, "/health");
               assert.strictEqual((await req("/courses/terms")).status, 200, "/courses/terms");
+
+              // CORS preflight allows configured origin & DELETE method; rejects evil origin
+              const preOk = await req("/users/1/courses/1", {
+                method: "OPTIONS",
+                headers: { origin: "https://mls-dev.dlsu-lscs.org", "access-control-request-method": "DELETE" },
+              });
+              assert.strictEqual(preOk.headers.get("access-control-allow-origin"), "https://mls-dev.dlsu-lscs.org", "CORS allow origin");
+              assert.ok((preOk.headers.get("access-control-allow-methods") || "").includes("DELETE"), "CORS allow DELETE");
+              const preBad = await req("/courses/terms", { headers: { origin: "https://evil.example" } });
+              assert.strictEqual(preBad.headers.get("access-control-allow-origin"), null, "CORS reject evil origin");
+
+              // OAuth callback fails closed without matching CSRF state cookie
+              assert.strictEqual((await req("/auth/google/callback?code=fake")).status, 403, "callback missing state");
+              assert.strictEqual((await req("/auth/google/callback?code=fake&state=abc", { headers: { cookie: "mls_oauth_state=xyz" } })).status, 403, "callback mismatched state");
 
               // Unauthenticated must be 401
               for (const [m, p] of [
@@ -234,11 +284,11 @@ jobs:
                 assert.strictEqual(r.status, 401, `Unauth ${m} ${p} got ${r.status}`);
               }
 
-              // Forged tokens (alg:none & wrong secret) must be 401
+              // Forged tokens must be 401
               assert.strictEqual((await req("/users/1", { headers: { authorization: `Bearer ${noneToken}` } })).status, 401, "alg:none");
               assert.strictEqual((await req("/users/1", { headers: { authorization: `Bearer ${badToken}` } })).status, 401, "wrong secret");
 
-              // Authenticated user 1: fail-closed admin ops, IDOR blocked, self allowed
+              // Authenticated user 1
               const h1 = { authorization: `Bearer ${u1Token}` };
               assert.strictEqual((await req("/users", { headers: h1 })).status, 403, "GET /users");
               assert.strictEqual((await req("/users", { method: "POST", headers: { ...h1, "content-type": "application/json" }, body: "{}" })).status, 403, "POST /users");
@@ -246,29 +296,41 @@ jobs:
               assert.strictEqual((await req("/users/2", { method: "PUT", headers: { ...h1, "content-type": "application/json" }, body: JSON.stringify({ givenName: "x" }) })).status, 403, "IDOR PUT /users/2");
               assert.strictEqual((await req("/users/2", { method: "DELETE", headers: h1 })).status, 403, "IDOR DELETE /users/2");
               assert.strictEqual((await req("/users/2/courses/1", { method: "DELETE", headers: h1 })).status, 403, "IDOR DELETE /users/2/courses/1");
+              assert.strictEqual((await req("/courses/fetch", { method: "POST", headers: { ...h1, "content-type": "application/json" }, body: "{}" })).status, 503, "scraper disabled");
               assert.strictEqual((await req("/users/abc", { headers: h1 })).status, 400, "invalid id");
               assert.strictEqual((await req("/users/1", { headers: h1 })).status, 200, "self GET /users/1");
               assert.strictEqual((await req("/users/1/courses", { headers: h1 })).status, 200, "self GET /users/1/courses");
-              console.log("All authz, IDOR, JWT, and health assertions passed.");
+              console.log("All authz, IDOR, JWT, CORS, OAuth CSRF, scraper, and health assertions passed.");
             })().catch((e) => { console.error(e); process.exit(1); });
           '
 
-          echo "=== Verify /health returns 503 when DB is unreachable ==="
-          docker run -d \
-            --name "${API_NODB}" \
-            -e DB_URL="postgresql://ci:ci@127.0.0.1:5439/missing" \
-            -e JWT_SECRET="${JWT_SEC}" \
-            lscs-mls-api:ci >/dev/null
-          sleep 3
-          docker exec "${API_NODB}" node -e '
+          echo "=== Database failure & automatic recovery test ==="
+          docker stop "${PG}" >/dev/null
+          docker exec "${API}" node -e '
             (async () => {
               const live = await fetch("http://127.0.0.1:3000/health/live");
               const ready = await fetch("http://127.0.0.1:3000/health");
-              if (live.status !== 200) throw new Error("Expected /health/live 200, got " + live.status);
-              if (ready.status !== 503) throw new Error("Expected /health 503 when DB down, got " + ready.status);
-              console.log("Degraded DB check passed: /health/live=200 /health=503");
+              if (live.status !== 200) throw new Error("Expected /health/live 200 during DB outage, got " + live.status);
+              if (ready.status !== 503) throw new Error("Expected /health 503 during DB outage, got " + ready.status);
+              console.log("Outage check passed: /health/live=200 /health=503");
             })().catch((e) => { console.error(e); process.exit(1); });
           '
+          docker start "${PG}" >/dev/null
+          recovered=0
+          for i in $(seq 1 30); do
+            if docker exec "${API}" node -e 'fetch("http://127.0.0.1:3000/health").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then
+              recovered=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${recovered}" != "1" ]; then
+            echo "::error::API failed to recover /health=200 after Postgres restarted"
+            exit 1
+          fi
+          restarts_after="$(docker inspect --format '{{.RestartCount}}' "${API}")"
+          echo "DB recovery passed: /health=200 restarts=${restarts_after}"
+          test "${restarts_after}" = "0"
 
       - name: Install Trivy v0.70.0 (SHA-256 verified)
         run: |

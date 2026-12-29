@@ -6,6 +6,7 @@ import courseRoutes from "./routes/course.routes.js";
 import userRoutes from "./routes/user.routes.js";
 import authRoutes from "./routes/auth.routes.js";
 import selectedCoursesRoutes from "./routes/selected-courses.routes.js";
+import { parseAllowedOrigins } from "./config/cors.js";
 import { getJwtSecret } from "./middlewares/auth.middleware.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
 
@@ -13,7 +14,8 @@ dotenv.config();
 const port = Number(process.env.PORT) || 3000;
 const host = process.env.HOST || 'localhost';
 
-// Fail closed at startup if JWT_SECRET is missing.
+// Fail closed at startup on misconfigured CORS_ORIGINS or missing JWT_SECRET.
+const allowedOrigins = parseAllowedOrigins(process.env.CORS_ORIGINS);
 getJwtSecret();
 
 const app = Fastify({
@@ -21,7 +23,7 @@ const app = Fastify({
 });
 
 app.register(cors, {
-  origin: 'http://localhost:3001',
+  origin: allowedOrigins,
   methods: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
 });
 

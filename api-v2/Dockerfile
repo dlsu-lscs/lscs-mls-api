@@ -35,7 +35,7 @@ COPY --chown=node:node --from=prod-deps /app/node_modules ./node_modules
 COPY --chown=node:node --from=builder /app/dist ./dist
 COPY --chown=node:node package.json ./package.json
 COPY --chown=node:node drizzle ./drizzle
-COPY --chown=node:node src/db/PostgreSQL-Translated.sql ./schema/PostgreSQL-Translated.sql
+COPY --chown=node:node scripts/migrate.mjs ./scripts/migrate.mjs
 
 USER node
 
