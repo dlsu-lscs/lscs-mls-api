@@ -89,7 +89,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -115,6 +115,7 @@ services:
         max-file: "3"
     networks:
       - mls_staging_internal
+      - mls_staging_egress
 
 volumes:
   mls_api_staging_pgdata:
@@ -122,3 +123,5 @@ volumes:
 networks:
   mls_staging_internal:
     internal: true
+  # Only the API uses this network for outbound Google OAuth HTTPS.
+  mls_staging_egress: {}

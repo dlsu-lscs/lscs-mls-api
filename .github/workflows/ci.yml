@@ -163,6 +163,18 @@ jobs:
             sleep 1
           done
 
+          echo "=== Migration status does not create a tracking table ==="
+          docker run --rm --network "${NET}" -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs --status
+          test "$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT to_regclass('schema_migrations') IS NULL;")" = "t"
+          echo "=== Reject untracked existing schema without changing it ==="
+          docker exec "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 -c 'CREATE TABLE users (uid integer PRIMARY KEY); INSERT INTO users VALUES (123);'
+          if docker run --rm --network "${NET}" -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs; then
+            echo "::error::Migration accepted an untracked existing schema"
+            exit 1
+          fi
+          test "$(docker exec "${PG}" psql -U ci -d mls -tAc 'SELECT uid FROM users;')" = "123"
+          test "$(docker exec "${PG}" psql -U ci -d mls -tAc "SELECT to_regclass('schema_migrations') IS NULL;")" = "t"
+          docker exec "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 -c 'DROP TABLE users;'
           echo "=== Reproducible migrations: fresh, idempotent re-run, status ==="
           docker run --rm --network "${NET}" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
             -e DB_URL="${DB_URL}" lscs-mls-api:ci node scripts/migrate.mjs
@@ -363,6 +375,63 @@ jobs:
           restarts_after="$(docker inspect --format '{{.RestartCount}}' "${API}")"
           echo "DB recovery passed: /health=200 restarts=${restarts_after}"
           test "${restarts_after}" = "0"
+
+      - name: Verify liveness under prolonged PostgreSQL outage in isolated Swarm
+        run: |
+          set -euo pipefail
+          # GitHub-hosted ephemeral runner only; never run this on the shared VPS.
+          test "$(docker info --format '{{.Swarm.LocalNodeState}}')" = "inactive"
+          advertise_ip="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+          test -n "$advertise_ip"
+          docker swarm init --advertise-addr "$advertise_ip"
+          NET=mls-swarm-ci-net
+          PG=mls-swarm-ci-pg
+          API=mls-swarm-ci-api
+          cleanup() {
+            docker service rm "$API" >/dev/null 2>&1 || true
+            docker rm -f "$PG" >/dev/null 2>&1 || true
+            docker network rm "$NET" >/dev/null 2>&1 || true
+            docker swarm leave --force >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create --driver overlay --attachable "$NET"
+          PG_PASS="ci-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          JWT_SEC="ci-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          docker run -d --name "$PG" --network "$NET" -e POSTGRES_USER=ci -e POSTGRES_PASSWORD="$PG_PASS" -e POSTGRES_DB=mls postgres:18-alpine
+          for i in $(seq 1 60); do
+            if docker exec "$PG" psql -U ci -d mls -tAc 'SELECT 1' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker run --rm --network "$NET" -e "DB_URL=postgresql://ci:${PG_PASS}@${PG}:5432/mls" lscs-mls-api:ci node scripts/migrate.mjs
+          docker service create --detach=true --no-resolve-image --name "$API" --network "$NET" \
+            --env "DB_URL=postgresql://ci:${PG_PASS}@${PG}:5432/mls" --env "JWT_SECRET=$JWT_SEC" \
+            --env "CORS_ORIGINS=https://mls.example.test" --health-interval 3s --health-timeout 3s \
+            --health-start-period 2s --health-retries 3 lscs-mls-api:ci
+          cid=""
+          for i in $(seq 1 60); do
+            candidate="$(docker ps -q --filter "label=com.docker.swarm.service.name=$API" | head -n 1)"
+            if [ -n "$candidate" ] && [ "$(docker inspect --format '{{.State.Health.Status}}' "$candidate")" = healthy ] && \
+              docker exec "$candidate" node -e 'fetch("http://127.0.0.1:3000/health").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then
+              cid="$candidate"; break
+            fi
+            sleep 1
+          done
+          test -n "$cid"
+          docker stop "$PG"
+          # Longer than three health intervals; the original task must survive.
+          sleep 18
+          test "$(docker ps -q --filter "label=com.docker.swarm.service.name=$API")" = "$cid"
+          test "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" = healthy
+          docker exec "$cid" node -e 'Promise.all([fetch("http://127.0.0.1:3000/health/live"),fetch("http://127.0.0.1:3000/health")]).then(([a,b])=>process.exit(a.status===200&&b.status===503?0:1)).catch(()=>process.exit(1))'
+          docker start "$PG"
+          recovered=0
+          for i in $(seq 1 60); do
+            if docker exec "$cid" node -e 'fetch("http://127.0.0.1:3000/health").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then recovered=1; break; fi
+            sleep 1
+          done
+          test "$recovered" = 1
+          test "$(docker ps -q --filter "label=com.docker.swarm.service.name=$API")" = "$cid"
+          echo "Swarm retained the same API task through the DB outage and recovery."
 
       - name: Install Trivy v0.70.0 (SHA-256 verified)
         run: |

@@ -32,25 +32,48 @@ function sha256(content) {
 }
 
 async function run() {
-  const client = new Client({ connectionString: dbUrl });
+  const client = new Client({ connectionString: dbUrl, connectionTimeoutMillis: 5_000, statement_timeout: 60_000 });
   await client.connect();
 
   try {
     await client.query("SELECT pg_advisory_lock($1)", [LOCK_ID]);
 
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        filename TEXT PRIMARY KEY,
-        sha256 TEXT NOT NULL,
-        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
-
-    const appliedRes = await client.query(
-      "SELECT filename, sha256, applied_at FROM schema_migrations ORDER BY filename ASC",
-    );
+    // Status is genuinely read-only, including on an empty database.
+    if (statusOnly) await client.query("BEGIN READ ONLY");
+    const registry = await client.query("SELECT to_regclass('schema_migrations') AS registry");
+    const hasRegistry = registry.rows[0].registry !== null;
+    const appliedRes = hasRegistry
+      ? await client.query("SELECT filename, sha256, applied_at FROM schema_migrations ORDER BY filename ASC")
+      : { rows: [] };
     const applied = new Map(appliedRes.rows.map((r) => [r.filename, r]));
     const files = listMigrations();
+    if (files.length === 0) throw new Error("No migration files found.");
+    for (const filename of applied.keys()) {
+      if (!files.includes(filename)) throw new Error(`Applied migration is missing locally: ${filename}`);
+    }
+
+    // An untracked existing MLS schema is not a fresh database. Never silently
+    // adopt it with CREATE TABLE IF NOT EXISTS; require a reviewed baseline.
+    if (!applied.has("0000_initial.sql")) {
+      const existing = await client.query(`
+        SELECT table_name FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name IN ('courses', 'course_timeslots', 'course_enrollments', 'users', 'selected_courses')
+      `);
+      if (existing.rowCount > 0) {
+        throw new Error("Untracked existing MLS schema; explicit baseline review required.");
+      }
+    }
+
+    if (!statusOnly && !hasRegistry) {
+      await client.query(`
+        CREATE TABLE schema_migrations (
+          filename TEXT PRIMARY KEY,
+          sha256 TEXT NOT NULL,
+          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+    }
 
     for (const file of files) {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), "utf8");
@@ -91,10 +114,14 @@ async function run() {
     if (statusOnly) {
       const pendingCount = files.filter((f) => !applied.has(f)).length;
       console.log(`Status: ${applied.size} applied, ${pendingCount} pending.`);
+      await client.query("COMMIT");
     } else {
       console.log(`Migrations complete (${files.length} total checked).`);
     }
   } finally {
+    if (statusOnly) {
+      try { await client.query("ROLLBACK"); } catch { /* connection may be closed */ }
+    }
     try {
       await client.query("SELECT pg_advisory_unlock($1)", [LOCK_ID]);
     } catch {
