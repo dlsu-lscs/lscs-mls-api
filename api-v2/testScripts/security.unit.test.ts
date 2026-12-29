@@ -49,6 +49,21 @@ describe('isAllowedDlsuAccount (Issue #40)', () => {
       { email: 42, email_verified: true },
       {},
     ];
+    assert.equal(
+      isAllowedDlsuAccount(
+        { email: 'student@dlsu.edu.ph', email_verified: true },
+        { requireHostedDomain: true },
+      ),
+      false,
+      'Expected rejection when hd is missing and requireHostedDomain=true',
+    );
+    assert.equal(
+      isAllowedDlsuAccount(
+        { email: 'student@dlsu.edu.ph', email_verified: true, hd: 'dlsu.edu.ph' },
+        { requireHostedDomain: true },
+      ),
+      true,
+    );
     for (const c of cases) {
       assert.equal(isAllowedDlsuAccount(c), false, `Expected rejection for ${JSON.stringify(c)}`);
     }
@@ -113,6 +128,7 @@ describe('isValidGoogleTokenInfo (audience, issuer, expiry, subject, domain)', (
       { payload: { ...validIdToken, email_verified: 'false' }, requireIssuer: true, reason: 'unverified email string false' },
       { payload: { ...validIdToken, email: 'attacker@gmail.com' }, requireIssuer: true, reason: 'non-DLSU email' },
       { payload: { ...validIdToken, hd: 'other.edu' }, requireIssuer: true, reason: 'mismatched hd' },
+      { payload: { ...validIdToken, hd: undefined }, requireIssuer: true, reason: 'missing hd on id_token' },
     ];
     for (const c of cases) {
       assert.equal(

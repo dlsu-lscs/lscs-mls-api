@@ -37,8 +37,13 @@ function isEmailVerified(value: unknown): boolean {
  * Verifies that a Google userinfo payload represents a verified @dlsu.edu.ph account.
  * Fails closed when email is missing, malformed, unverified, on another domain,
  * or carries a conflicting Google Workspace hosted-domain (`hd`) claim.
+ * Pass `requireHostedDomain: true` (default for userinfo and ID tokens) to reject
+ * accounts missing the `hd` claim per Google's Workspace restriction guidance.
  */
-export function isAllowedDlsuAccount(payload: GoogleUserInfoPayload): boolean {
+export function isAllowedDlsuAccount(
+  payload: GoogleUserInfoPayload,
+  options: { requireHostedDomain?: boolean } = {},
+): boolean {
   if (!payload || typeof payload.email !== "string") {
     return false;
   }
@@ -49,6 +54,10 @@ export function isAllowedDlsuAccount(payload: GoogleUserInfoPayload): boolean {
   const normalized = payload.email.trim().toLowerCase();
   const parts = normalized.split("@");
   if (parts.length !== 2 || parts[0].length === 0 || parts[1] !== ALLOWED_EMAIL_DOMAIN) {
+    return false;
+  }
+
+  if (options.requireHostedDomain && payload.hd === undefined) {
     return false;
   }
 
@@ -107,7 +116,9 @@ export function isValidGoogleTokenInfo(
     return false;
   }
 
-  return isAllowedDlsuAccount(payload);
+  return isAllowedDlsuAccount(payload, {
+    requireHostedDomain: Boolean(options.requireIssuer),
+  });
 }
 
 /** Constant-time string comparison for OAuth CSRF state tokens. */

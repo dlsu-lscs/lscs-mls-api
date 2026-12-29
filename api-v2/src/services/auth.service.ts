@@ -103,7 +103,7 @@ export async function googleAuth2(accessToken: string): Promise<{ jwtString: str
 
   const payload = (await response.json()) as GoogleUserInfoPayload;
 
-  if (!isAllowedDlsuAccount(payload)) {
+  if (!isAllowedDlsuAccount(payload, { requireHostedDomain: true })) {
     throw new AuthForbiddenError('Only verified @dlsu.edu.ph accounts are allowed.');
   }
 

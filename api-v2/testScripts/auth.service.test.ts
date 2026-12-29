@@ -263,6 +263,30 @@ export async function runAuthServiceTests() {
         invoke: () => googleAuthFromIdToken("bad-iss-token"),
       },
       {
+        label: "missing hd claim on userinfo",
+        handlers: {
+          tokeninfo: {
+            ok: true,
+            payload: { aud: TEST_CLIENT_ID, exp: FUTURE_EXP, sub: badSub, email: "bad@dlsu.edu.ph", email_verified: "true" },
+          },
+          userinfo: {
+            ok: true,
+            payload: { sub: badSub, email: "bad@dlsu.edu.ph", email_verified: true },
+          },
+        },
+        invoke: () => googleAuth2("missing-hd-userinfo-token"),
+      },
+      {
+        label: "missing hd claim on id_token",
+        handlers: {
+          tokeninfo: {
+            ok: true,
+            payload: { iss: "https://accounts.google.com", aud: TEST_CLIENT_ID, exp: FUTURE_EXP, sub: badSub, email: "bad@dlsu.edu.ph", email_verified: "true" },
+          },
+        },
+        invoke: () => googleAuthFromIdToken("missing-hd-id-token"),
+      },
+      {
         label: "failed userinfo",
         handlers: {
           tokeninfo: {
