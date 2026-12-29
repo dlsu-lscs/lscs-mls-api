@@ -1,9 +1,10 @@
 import type { FastifyPluginAsync } from "fastify";
 import * as CourseController from "../controller/course.controller.js";
+import { authMiddleware } from "../middlewares/auth.middleware.js";
 
 const courseRoutes: FastifyPluginAsync = async (app) => {
-  // POST /courses/fetch → fetchCourses
-  app.post("/fetch", CourseController.fetchCourses);
+  // POST /courses/fetch → fetchCourses (authenticated; admin role gating tracked separately)
+  app.post("/fetch", { preHandler: authMiddleware }, CourseController.fetchCourses);
 
   // GET /courses/search/:courseName → getAllCoursesByCourseName
   app.get("/search/:courseName", CourseController.getAllCoursesByCourseName);

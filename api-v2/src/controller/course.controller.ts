@@ -24,7 +24,7 @@ export async function fetchCourses(
     if (["Parsing error", "OTP", "Fetch", "Login"].includes(err.message)) {
       return reply.code(400).send({ message: err.message });
     } else {
-      return reply.code(500).send({ message: "Internal server error.", err: err.message });
+      return reply.code(500).send({ message: "Internal server error." });
     }
   }
 }

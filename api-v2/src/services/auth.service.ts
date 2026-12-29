@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken';
 import { User } from '../dtos/user.dto.js';
+import { getJwtSecret } from '../middlewares/auth.middleware.js';
 import { getUserByUserId, createUser, updateUser } from './user.service.js';
 
 export async function googleAuth2(accessToken: string): Promise<{ jwtString: string; user: User }> {
@@ -40,10 +41,9 @@ export async function googleAuth2(accessToken: string): Promise<{ jwtString: str
 
     const jwtString = jwt.sign(
       userInfo,
-      process.env.JWT_SECRET ?? (() => {
-        throw new Error('JWT_SECRET not configured');
-      })(),
+      getJwtSecret(),
       {
+        algorithm: 'HS256',
         expiresIn: '14d',
       },
     );

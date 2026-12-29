@@ -3,9 +3,8 @@ import * as SelectedCourseController from "../controller/selected-courses.contro
 import { authMiddleware } from "../middlewares/auth.middleware.js";
 import { requireSelf } from "../middlewares/requireSelf.js";
 
-
 const selectedCoursesRoutes: FastifyPluginAsync = async (app) => {
-  // All routes require authentication
+  // All routes require authentication and resource ownership.
   app.addHook("preHandler", authMiddleware);
 
   // POST /users/:id/courses - Add a course to user's saved courses
@@ -17,6 +16,7 @@ const selectedCoursesRoutes: FastifyPluginAsync = async (app) => {
   // DELETE /users/:userId/courses/:courseId - Remove a saved course
   app.delete(
     "/users/:userId/courses/:courseId",
+    { preHandler: requireSelf },
     SelectedCourseController.removeSelectedCourse,
   );
 };

@@ -1,0 +1,283 @@
+---
+name: CI — api-v2 build, security & container checks
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions: {}
+
+jobs:
+  api-checks:
+    name: Build, typecheck & audit (api-v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: api-v2
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: api-v2/package-lock.json
+
+      - name: Install dependencies (no lifecycle scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Compile TypeScript (dist/index.js)
+        run: |
+          npm run build
+          test -f dist/index.js
+
+  secret-scan:
+    name: Secret scan (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks v8.30.1 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+
+      - name: Scan repository git history
+        run: /tmp/gitleaks git --redact --exit-code 1 .
+
+  container-verify:
+    name: Container build, authz, health & Trivy scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify root Dockerfile fails closed without API_TARGET
+        run: |
+          set -euo pipefail
+          if docker build -t lscs-mls-api:should-fail . >/tmp/unset-build.log 2>&1; then
+            echo "::error::Root Dockerfile must fail closed when API_TARGET is unset"
+            exit 1
+          fi
+          echo "Root Dockerfile correctly failed closed without API_TARGET."
+
+      - name: Build hardened api-v2 images (standalone & root target)
+        run: |
+          docker build -t lscs-mls-api:ci api-v2
+          docker build --build-arg API_TARGET=api-v2 -t lscs-mls-api:root-ci .
+
+      - name: Verify fail-closed startup without JWT_SECRET
+        run: |
+          set -euo pipefail
+          if docker run --rm -e DB_URL="postgresql://ci:ci@127.0.0.1:5432/mls" lscs-mls-api:ci >/tmp/no-secret.log 2>&1; then
+            echo "::error::Container must exit non-zero when JWT_SECRET is missing"
+            exit 1
+          fi
+          echo "Container correctly exited non-zero without JWT_SECRET."
+
+      - name: Start isolated Postgres 18, verify health, authz, and IDOR checks
+        run: |
+          set -euo pipefail
+          NET="mls-api-ci-net"
+          PG="mls-api-ci-pg"
+          API="mls-api-ci-app"
+          API_NODB="mls-api-ci-nodb"
+          PG_PASS="ci-ephemeral-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          JWT_SEC="ci-jwt-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+          cleanup() {
+            docker rm -f "${API}" "${API_NODB}" "${PG}" >/dev/null 2>&1 || true
+            docker network rm "${NET}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker network create "${NET}" >/dev/null
+          docker run -d \
+            --name "${PG}" \
+            --network "${NET}" \
+            -e POSTGRES_USER=ci \
+            -e POSTGRES_PASSWORD="${PG_PASS}" \
+            -e POSTGRES_DB=mls \
+            postgres:18-alpine >/dev/null
+
+          for i in $(seq 1 30); do
+            if docker exec "${PG}" pg_isready -U ci -d mls >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 < api-v2/src/db/PostgreSQL-Translated.sql
+          docker exec -i "${PG}" psql -U ci -d mls -v ON_ERROR_STOP=1 <<'SQL'
+            INSERT INTO users (email, given_name, family_name, user_id) VALUES
+              ('u1@example.test', 'User', 'One', 'google-sub-1'),
+              ('u2@example.test', 'User', 'Two', 'google-sub-2');
+            INSERT INTO courses (course_name, section, modality, term, campus) VALUES
+              ('CSARCH1', 'S11', 'F2F', 'Term 1', 'Manila');
+            INSERT INTO selected_courses (course_id, user_id) VALUES (1, 2);
+          SQL
+
+          docker run -d \
+            --name "${API}" \
+            --network "${NET}" \
+            -p 127.0.0.1:3000:3000 \
+            -e DB_URL="postgresql://ci:${PG_PASS}@${PG}:5432/mls" \
+            -e JWT_SECRET="${JWT_SEC}" \
+            --health-interval=3s \
+            --health-timeout=3s \
+            --health-start-period=2s \
+            --health-retries=3 \
+            lscs-mls-api:ci >/dev/null
+
+          echo "=== Waiting for 5 consecutive successful health probes ==="
+          probes_ok=0
+          for attempt in $(seq 1 30); do
+            state="$(docker inspect --format '{{.State.Health.Status}}|{{.RestartCount}}|{{len .State.Health.Log}}' "${API}")"
+            status="${state%%|*}"
+            rest="${state#*|}"
+            restarts="${rest%%|*}"
+            log_len="${rest#*|}"
+            echo "attempt=${attempt} status=${status} restarts=${restarts} log_len=${log_len}"
+            if [ "${restarts}" != "0" ]; then
+              echo "::error::Container restarted (${restarts})"
+              docker logs "${API}" || true
+              exit 1
+            fi
+            if [ "${status}" = "healthy" ] && [ "${log_len}" -ge 5 ]; then
+              fail_count="$(docker inspect --format '{{range .State.Health.Log}}{{.ExitCode}}{{"\n"}}{{end}}' "${API}" | awk 'NF && $0 != "0" {c++} END {print c+0}')"
+              if [ "${fail_count}" = "0" ]; then
+                probes_ok=1
+                break
+              fi
+            fi
+            sleep 2
+          done
+
+          if [ "${probes_ok}" != "1" ]; then
+            echo "::error::Did not observe 5 consecutive healthy probes without restarts"
+            docker logs "${API}" || true
+            exit 1
+          fi
+
+          echo "=== Runtime hardening checks ==="
+          uid_out="$(docker exec "${API}" id)"
+          echo "id=${uid_out}"
+          case "${uid_out}" in
+            "uid=1000(node)"*) ;;
+            *) echo "::error::Expected uid=1000(node), got: ${uid_out}"; exit 1 ;;
+          esac
+          docker exec "${API}" sh -c 'test ! -e /usr/local/lib/node_modules/npm && test ! -e /usr/local/lib/node_modules/corepack && test ! -e /app/node_modules/tsx && test ! -e /app/node_modules/ph'
+          docker exec "${API}" sh -c 'apk list -I busybox busybox-binsh ssl_client'
+          echo "node=$(docker exec "${API}" node -v)"
+
+          echo "=== Health, public read, authz & IDOR checks ==="
+          docker exec -e JWT_SEC="${JWT_SEC}" "${API}" node -e '
+            const crypto = require("crypto");
+            const assert = require("assert");
+            const b64u = (v) => Buffer.from(v).toString("base64url");
+            const signHS256 = (payload, secret) => {
+              const h = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+              const p = b64u(JSON.stringify(payload));
+              const sig = crypto.createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url");
+              return `${h}.${p}.${sig}`;
+            };
+            const algNone = (payload) => `${b64u(JSON.stringify({ alg: "none", typ: "JWT" }))}.${b64u(JSON.stringify(payload))}.`;
+            const base = "http://127.0.0.1:3000";
+            const req = (path, opts = {}) => fetch(base + path, opts);
+            const u1Token = signHS256({ userId: "google-sub-1" }, process.env.JWT_SEC);
+            const badToken = signHS256({ userId: "google-sub-1" }, "wrong-secret");
+            const noneToken = algNone({ userId: "google-sub-1" });
+            (async () => {
+              // Health & public read
+              assert.strictEqual((await req("/health/live")).status, 200, "/health/live");
+              assert.strictEqual((await req("/health")).status, 200, "/health");
+              assert.strictEqual((await req("/courses/terms")).status, 200, "/courses/terms");
+
+              // Unauthenticated must be 401
+              for (const [m, p] of [
+                ["GET", "/users"],
+                ["POST", "/users"],
+                ["GET", "/users/1"],
+                ["PUT", "/users/1"],
+                ["DELETE", "/users/1"],
+                ["POST", "/courses/fetch"],
+                ["DELETE", "/users/1/courses/1"],
+              ]) {
+                const r = await req(p, { method: m, headers: m === "POST" || m === "PUT" ? { "content-type": "application/json" } : {}, body: m === "POST" || m === "PUT" ? "{}" : undefined });
+                assert.strictEqual(r.status, 401, `Unauth ${m} ${p} got ${r.status}`);
+              }
+
+              // Forged tokens (alg:none & wrong secret) must be 401
+              assert.strictEqual((await req("/users/1", { headers: { authorization: `Bearer ${noneToken}` } })).status, 401, "alg:none");
+              assert.strictEqual((await req("/users/1", { headers: { authorization: `Bearer ${badToken}` } })).status, 401, "wrong secret");
+
+              // Authenticated user 1: fail-closed admin ops, IDOR blocked, self allowed
+              const h1 = { authorization: `Bearer ${u1Token}` };
+              assert.strictEqual((await req("/users", { headers: h1 })).status, 403, "GET /users");
+              assert.strictEqual((await req("/users", { method: "POST", headers: { ...h1, "content-type": "application/json" }, body: "{}" })).status, 403, "POST /users");
+              assert.strictEqual((await req("/users/2", { headers: h1 })).status, 403, "IDOR GET /users/2");
+              assert.strictEqual((await req("/users/2", { method: "PUT", headers: { ...h1, "content-type": "application/json" }, body: JSON.stringify({ givenName: "x" }) })).status, 403, "IDOR PUT /users/2");
+              assert.strictEqual((await req("/users/2", { method: "DELETE", headers: h1 })).status, 403, "IDOR DELETE /users/2");
+              assert.strictEqual((await req("/users/2/courses/1", { method: "DELETE", headers: h1 })).status, 403, "IDOR DELETE /users/2/courses/1");
+              assert.strictEqual((await req("/users/abc", { headers: h1 })).status, 400, "invalid id");
+              assert.strictEqual((await req("/users/1", { headers: h1 })).status, 200, "self GET /users/1");
+              assert.strictEqual((await req("/users/1/courses", { headers: h1 })).status, 200, "self GET /users/1/courses");
+              console.log("All authz, IDOR, JWT, and health assertions passed.");
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
+          echo "=== Verify /health returns 503 when DB is unreachable ==="
+          docker run -d \
+            --name "${API_NODB}" \
+            -e DB_URL="postgresql://ci:ci@127.0.0.1:5439/missing" \
+            -e JWT_SECRET="${JWT_SEC}" \
+            lscs-mls-api:ci >/dev/null
+          sleep 3
+          docker exec "${API_NODB}" node -e '
+            (async () => {
+              const live = await fetch("http://127.0.0.1:3000/health/live");
+              const ready = await fetch("http://127.0.0.1:3000/health");
+              if (live.status !== 200) throw new Error("Expected /health/live 200, got " + live.status);
+              if (ready.status !== 503) throw new Error("Expected /health 503 when DB down, got " + ready.status);
+              console.log("Degraded DB check passed: /health/live=200 /health=503");
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
+      - name: Install Trivy v0.70.0 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.70.0/trivy_0.70.0_Linux-64bit.tar.gz"
+          echo "8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9  /tmp/trivy.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          chmod +x /tmp/trivy
+
+      - name: Scan final hardened image with Trivy
+        run: /tmp/trivy image --severity HIGH,CRITICAL --exit-code 1 --no-progress lscs-mls-api:ci
